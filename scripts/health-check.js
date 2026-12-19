@@ -166,7 +166,7 @@ function check() {
             key: 'relogin-browser-missing',
             title: '账号2 重新登录用的浏览器不见了',
             detail: `${browser} 不存在，国区 token 失效时 relogin:account2 会直接失败。`
-                + '\n\n修复：cd ~/Developer/dailysync-rev && corepack yarn install'
+                + '\n\n修复：cd ~/04_Runtime/dailysync && corepack yarn install'
                 + '（会重新下载浏览器并登记本项目在用），再跑 corepack yarn relogin:check 确认。',
         });
     }
@@ -212,7 +212,7 @@ function buildCard(status) {
             {
                 tag: 'markdown',
                 content: '**怎么处理**\n'
-                    + '```\ncd ~/Developer/dailysync-rev\n'
+                    + '```\ncd ~/04_Runtime/dailysync\n'
                     + 'tail -50 ~/.dailysync/logs/sync-$(date +%F).log   # 看日志\n'
                     + 'corepack yarn sync                                # 手动跑一次\n'
                     + 'corepack yarn relogin:cn 1                        # 账号1 重新登录\n'
