@@ -224,20 +224,58 @@ function buildCard(status) {
     };
 }
 
-// lark-cli 按环境变量选配置工作区：设了 HERMES_HOME 就用 ~/.lark-cli/hermes/config.json
-// （已绑飞书机器人 Mini 酱；变量只需存在，指向的目录不必真实存在）。不设时它退回
-// ~/.lark-cli/config.json 里那个没登录的 app，报「set valid app_id and app_secret」。
-function larkCliEnv() {
-    const env = { ...process.env };
-    env.HERMES_HOME = env.HERMES_HOME || path.join(os.homedir(), '.hermes');
-    // lark-cli 的 shebang 是 #!/usr/bin/env node，而 launchd 给的 PATH 只有
-    // /usr/bin:/bin:/usr/sbin:/sbin，这几个目录里没有 node —— 推送会在还没发出请求时
-    // 就死在「env: node: No such file or directory」。run-sync.sh 是用绝对路径调起
-    // 本脚本的，所以进程自己跑得好好的，只有这一步是哑的。
-    // 把当前解释器所在目录补进 PATH，让 lark-cli 的 shebang 能解析到同一个 node。
+// 使用 hermes 工作区的 lark-cli 配置目录，清除会触发宿主绑定校验的环境变量。
+function larkCliEnv(baseEnv = process.env) {
+    const env = { ...baseEnv };
+    env.LARKSUITE_CLI_CONFIG_DIR = env.LARKSUITE_CLI_CONFIG_DIR || path.join(os.homedir(), '.lark-cli', 'hermes');
+    delete env.HERMES_HOME;
+    delete env.OPENCLAW_HOME;
+    delete env.LARKSUITE_CLI_PROFILE;
+    // lark-cli 的 shebang 是 #!/usr/bin/env node，而 launchd 的 PATH 仅含系统目录。
+    // 将当前 node 所在目录补进 PATH，确保子进程解析到同一个解释器。
     const nodeDir = path.dirname(process.execPath);
     env.PATH = [nodeDir, env.PATH].filter(Boolean).join(path.delimiter);
     return env;
+}
+
+function parseLarkCliError(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const hasNonZeroCode = parsed.code !== undefined && parsed.code !== 0;
+    const isExplicitFailure = parsed.ok === false || hasNonZeroCode || (parsed.ok !== true && Boolean(parsed.error));
+    if (!isExplicitFailure) return null;
+
+    const parts = [];
+    if (hasNonZeroCode) parts.push(`code=${parsed.code}`);
+
+    const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : null;
+    if (errObj) {
+        const kind = [errObj.type, errObj.subtype].filter(Boolean).join('/');
+        if (kind) parts.push(kind);
+        if (errObj.code !== undefined && errObj.code !== 0 && errObj.code !== parsed.code) {
+            parts.push(`code=${errObj.code}`);
+        }
+        const msg = errObj.message || errObj.msg;
+        if (msg) parts.push(String(msg));
+        if (errObj.hint) parts.push(`hint: ${errObj.hint}`);
+    } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        parts.push(parsed.error.trim());
+    }
+
+    const topMsg = parsed.msg || parsed.message;
+    if (topMsg && !parts.includes(String(topMsg))) {
+        parts.push(String(topMsg));
+    }
+
+    const summary = parts.join(' ').replace(/\s+/g, ' ').trim();
+    return (summary || raw.replace(/\s+/g, ' ').trim()).slice(0, 400);
 }
 
 function pushFeishu(card) {
@@ -255,17 +293,22 @@ function pushFeishu(card) {
             stdio: ['ignore', 'pipe', 'pipe'],
             env: larkCliEnv(),
         });
-        // lark-cli 失败时也可能返回 0，得看输出里的 code
-        try {
-            const j = JSON.parse(out);
-            if (j && j.code !== undefined && j.code !== 0) {
-                return { ok: false, error: `lark-cli code=${j.code} ${j.msg || j.error?.hint || ''}`.slice(0, 400) };
-            }
-        } catch { /* 非 JSON 输出视为成功 */ }
+        const jsonErr = parseLarkCliError(out);
+        if (jsonErr) {
+            return { ok: false, error: `lark-cli ${jsonErr}`.slice(0, 400) };
+        }
         return { ok: true };
     } catch (e) {
-        const detail = ((e.stdout || '') + (e.stderr || '') || e.message || '').toString();
-        return { ok: false, error: detail.replace(/\s+/g, ' ').trim().slice(0, 400) };
+        const stdout = (e.stdout || '').toString();
+        const stderr = (e.stderr || '').toString();
+        const statusTag = typeof e.status === 'number'
+            ? `exit=${e.status}`
+            : (e.signal ? `signal=${e.signal}` : (e.code ? `code=${e.code}` : 'failed'));
+        const parsedErr = parseLarkCliError(stdout) || parseLarkCliError(stderr);
+        const fallback = [stdout, stderr].map(s => s.trim()).filter(Boolean).join(' ') || e.message || '';
+        const detail = (parsedErr || fallback).replace(/\s+/g, ' ').trim();
+        const message = detail ? `lark-cli ${statusTag} ${detail}` : `lark-cli ${statusTag}`;
+        return { ok: false, error: message.slice(0, 400) };
     }
 }
 
@@ -298,36 +341,50 @@ function decideNotify(status, state) {
 
 // ---------- main ----------
 
-const status = check();
-const state = loadState();
-const decision = decideNotify(status, state);
+function main() {
+    const status = check();
+    const state = loadState();
+    const decision = decideNotify(status, state);
 
-let pushResult = null;
-if (NOTIFY && decision.send) {
-    pushResult = pushFeishu(buildCard(status));
-    if (pushResult.ok) {
-        saveState({ signature: decision.signature, notifiedAt: new Date().toISOString(), healthy: status.healthy });
+    let pushResult = null;
+    if (NOTIFY && decision.send) {
+        pushResult = pushFeishu(buildCard(status));
+        if (pushResult.ok) {
+            saveState({ signature: decision.signature, notifiedAt: new Date().toISOString(), healthy: status.healthy });
+        }
+    } else if (NOTIFY) {
+        // 状态没变也要记下来，避免 signature 漂移
+        saveState({ ...state, signature: decision.signature, healthy: status.healthy });
     }
-} else if (NOTIFY) {
-    // 状态没变也要记下来，避免 signature 漂移
-    saveState({ ...state, signature: decision.signature, healthy: status.healthy });
-}
 
-if (AS_JSON) {
-    console.log(JSON.stringify({ ...status, decision, pushResult }, null, 2));
-} else {
-    if (status.healthy) {
-        console.log(`✅ 同步服务正常（最后一次运行 ${status.hoursSinceLastRun ?? '?'} 小时前）`);
+    if (AS_JSON) {
+        console.log(JSON.stringify({ ...status, decision, pushResult }, null, 2));
     } else {
-        console.log(`❌ 发现 ${status.problems.length} 个问题：`);
-        for (const p of status.problems) {
-            console.log(`  [${p.level}] ${p.title}`);
-            console.log(`         ${p.detail.split('\n')[0]}`);
+        if (status.healthy) {
+            console.log(`✅ 同步服务正常（最后一次运行 ${status.hoursSinceLastRun ?? '?'} 小时前）`);
+        } else {
+            console.log(`❌ 发现 ${status.problems.length} 个问题：`);
+            for (const p of status.problems) {
+                console.log(`  [${p.level}] ${p.title}`);
+                console.log(`         ${p.detail.split('\n')[0]}`);
+            }
+        }
+        if (NOTIFY) {
+            console.log(`推送：${decision.send ? (pushResult?.ok ? '已发送' : '发送失败 ' + pushResult?.error) : '跳过（' + decision.reason + '）'}`);
         }
     }
-    if (NOTIFY) {
-        console.log(`推送：${decision.send ? (pushResult?.ok ? '已发送' : '发送失败 ' + pushResult?.error) : '跳过（' + decision.reason + '）'}`);
-    }
+
+    process.exit(status.healthy ? 0 : 1);
 }
 
-process.exit(status.healthy ? 0 : 1);
+if (require.main === module) {
+    main();
+}
+
+module.exports = {
+    larkCliEnv,
+    parseLarkCliError,
+    pushFeishu,
+    decideNotify,
+    check,
+};

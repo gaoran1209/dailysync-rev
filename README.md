@@ -106,9 +106,9 @@ node scripts/health-check.js --json
 hermes cron list                      # 两个 Hermes 定时任务的状态
 ```
 
-> 推送用的是 `~/.lark-cli/hermes/config.json` 里的飞书凭据。`lark-cli` 靠 `HERMES_HOME`
-> 这个环境变量选中该工作区，脚本里已经默认带上；不设的话它会退回另一个没登录的 app，
-> 报「set valid app_id and app_secret」。
+> 推送用的是 `~/.lark-cli/hermes/config.json` 里的飞书凭据。`scripts/health-check.js` 默认设置
+> `LARKSUITE_CLI_CONFIG_DIR=~/.lark-cli/hermes` 并清理 `HERMES_HOME`、`OPENCLAW_HOME`、
+> `LARKSUITE_CLI_PROFILE`，确保 `lark-cli` 稳定使用该工作区配置。
 
 ## 日常维护：基本不需要
 
