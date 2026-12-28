@@ -182,4 +182,72 @@ describe('run-sync.sh directory lock protocol', () => {
             fs.rmSync(dataDir, { recursive: true, force: true });
         }
     });
+
+    it('lock_age_seconds 准确计算过期锁目录年龄且不受失败的 stat -f 输出污染', () => {
+        const dataDir = createTempDataDir('lock-age-');
+        try {
+            const lockDir = path.join(dataDir, 'sync.lock');
+            fs.mkdirSync(lockDir, { recursive: true });
+            const sixtySecondsAgo = new Date(Date.now() - 60_000);
+            fs.utimesSync(lockDir, sixtySecondsAgo, sixtySecondsAgo);
+
+            // 1) 系统原生 stat（macOS BSD stat 或 Linux GNU stat）
+            const nativeRes = spawnSync(
+                '/bin/bash',
+                ['-c', 'source "$1"; lock_age_seconds', '_', path.join(REPO_ROOT, 'scripts/run-sync.sh')],
+                {
+                    cwd: REPO_ROOT,
+                    env: {
+                        ...process.env,
+                        DAILYSYNC_DATA_DIR: dataDir,
+                    },
+                    encoding: 'utf8',
+                },
+            );
+            assert.equal(nativeRes.status, 0, nativeRes.stderr);
+            const nativeAge = Number(nativeRes.stdout.trim());
+            assert.ok(Number.isFinite(nativeAge) && nativeAge >= 55 && nativeAge <= 75, `unexpected native age: ${nativeRes.stdout}`);
+
+            // 2) GNU stat 行为：stat -f %m 会打印文件系统信息并返回非零，再由 stat -c %Y 返回真实 mtime
+            const binDir = path.join(dataDir, 'gnu-stat-bin');
+            fs.mkdirSync(binDir, { recursive: true });
+            const gnuStatShim = path.join(binDir, 'stat');
+            fs.writeFileSync(
+                gnuStatShim,
+                [
+                    '#!/bin/bash',
+                    'if [ "${1:-}" = "-f" ]; then',
+                    '    echo "  File: \\"${3:-}\\""',
+                    '    echo "    ID: 0        Namelen: 255     Type: ext4"',
+                    '    echo "stat: cannot read file system information for \'%m\': No such file or directory" >&2',
+                    '    exit 1',
+                    'fi',
+                    'if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%Y" ]; then',
+                    `    exec "${process.execPath}" -e 'console.log(Math.floor(require("fs").statSync(process.argv[1]).mtimeMs / 1000))' "$3"`,
+                    'fi',
+                    'exit 1',
+                ].join('\n') + '\n',
+                { mode: 0o755 },
+            );
+
+            const gnuRes = spawnSync(
+                '/bin/bash',
+                ['-c', 'source "$1"; lock_age_seconds', '_', path.join(REPO_ROOT, 'scripts/run-sync.sh')],
+                {
+                    cwd: REPO_ROOT,
+                    env: {
+                        ...process.env,
+                        PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
+                        DAILYSYNC_DATA_DIR: dataDir,
+                    },
+                    encoding: 'utf8',
+                },
+            );
+            assert.equal(gnuRes.status, 0, gnuRes.stderr);
+            const gnuAge = Number(gnuRes.stdout.trim());
+            assert.ok(Number.isFinite(gnuAge) && gnuAge >= 55 && gnuAge <= 75, `unexpected gnu age: ${gnuRes.stdout}`);
+        } finally {
+            fs.rmSync(dataDir, { recursive: true, force: true });
+        }
+    });
 });
