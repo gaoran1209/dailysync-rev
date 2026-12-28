@@ -14,6 +14,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA_DIR="${DAILYSYNC_DATA_DIR:-$HOME/.dailysync}"
 LOG_DIR="$DATA_DIR/logs"
 LOCK_DIR="$DATA_DIR/sync.lock"
+LOCK_PID_GRACE_SECONDS="${DAILYSYNC_LOCK_PID_GRACE_SECONDS:-5}"
 TIMEOUT_SECONDS="${DAILYSYNC_TIMEOUT_SECONDS:-900}"
 LOG_KEEP_DAYS="${DAILYSYNC_LOG_KEEP_DAYS:-14}"
 
@@ -32,14 +33,52 @@ LOG_FILE="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
 
-# ---- 互斥：mkdir 是原子操作，比 lock 文件可靠 ----
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    STALE_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo '')"
-    if [ -n "$STALE_PID" ] && kill -0 "$STALE_PID" 2>/dev/null; then
-        log "上一轮同步（pid $STALE_PID）还在跑，本次跳过"
-        exit 0
+read_lock_pid() {
+    if [ -f "$LOCK_DIR/pid" ]; then
+        tr -d '[:space:]' < "$LOCK_DIR/pid" 2>/dev/null || true
     fi
-    log "发现残留的锁（pid=${STALE_PID:-未知}，进程已不在），清理后继续"
+}
+
+lock_age_seconds() {
+    local mtime now
+    mtime="$(stat -f %m "$LOCK_DIR" 2>/dev/null || stat -c %Y "$LOCK_DIR" 2>/dev/null || echo '')"
+    now="$(date +%s)"
+    if [[ "$mtime" =~ ^[0-9]+$ ]]; then
+        echo $(( now - mtime ))
+    else
+        echo 0
+    fi
+}
+
+cleanup_lock() {
+    local owner
+    owner="$(read_lock_pid)"
+    if [ "$owner" = "$$" ] && [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+        rm -rf "$LOCK_DIR"
+    fi
+}
+
+# ---- 互斥：mkdir + pid 目录锁（与自动部署工具 lock_dir 共用同一协议） ----
+if [ -L "$LOCK_DIR" ] || { [ -e "$LOCK_DIR" ] && [ ! -d "$LOCK_DIR" ]; }; then
+    log "锁路径非法（非目录或符号链接）：${LOCK_DIR}，本次跳过"
+    exit 1
+fi
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    STALE_PID="$(read_lock_pid)"
+    if [[ "$STALE_PID" =~ ^[0-9]+$ ]] && [ "$STALE_PID" -gt 0 ]; then
+        if kill -0 "$STALE_PID" 2>/dev/null; then
+            log "锁目录已被占用（pid ${STALE_PID}），本次跳过"
+            exit 0
+        fi
+    elif [ -d "$LOCK_DIR" ]; then
+        LOCK_AGE="$(lock_age_seconds)"
+        if [ "$LOCK_AGE" -lt "$LOCK_PID_GRACE_SECONDS" ]; then
+            log "锁目录刚创建（${LOCK_AGE}s），等待写入 pid，本次跳过"
+            exit 0
+        fi
+    fi
+    log "发现残留的锁（pid=${STALE_PID:-未知}，进程已不在或已过期），清理后继续"
     rm -rf "$LOCK_DIR"
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         log "抢锁失败，本次跳过"
@@ -47,7 +86,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     fi
 fi
 echo $$ > "$LOCK_DIR/pid"
-trap 'rm -rf "$LOCK_DIR"' EXIT
+trap cleanup_lock EXIT
 
 # ---- 代理会把出站流量绕到别的出口；同步一律走系统默认路由 ----
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
